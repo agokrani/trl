@@ -29,6 +29,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import numpy as np
 import pytest
 import torch
 from accelerate import PartialState
@@ -71,6 +72,33 @@ def convert(entries):
     return openenv_harness._turns_from_training_trace(TrainingTrace.from_entries(entries))
 
 
+def test_score_centering_preserves_sampler_candidates_in_training_sequences():
+    row = entry([1], [2, 3, 4], [-2.0, -0.5, -0.2], [0, 1, 0, 1])
+    # The sampled token can be outside the head. JSON also turns token ids into strings.
+    row.update(metadata={"node_id": "0"}, per_token_top_logps=[{"9": -0.3}, {}, {"4": -0.2, "6": -2.0}])
+    trace = TrainingTrace.from_entries([row])
+    turns = openenv_harness._turns_from_training_trace(trace, score_centering=True)
+    (seq,), _ = _chain_to_sequences(Rollout([], [], turns))
+    assert seq.completion_mask.tolist() == [0, 1, 0, 1]
+    assert seq.old_log_probs[1:].tolist() == pytest.approx([-2.0, -0.5, -0.2])
+    assert seq.sampler_ids.tolist() == [[-1, -1], [9, -1], [-1, -1], [4, 6]]
+    np.testing.assert_allclose(
+        seq.sampler_logprobs, [[-np.inf, -np.inf], [-0.3, -np.inf], [-np.inf, -np.inf], [-0.2, -2.0]]
+    )
+    assert openenv_harness._turns_from_training_trace(trace)[0].output_sampler_ids is None
+
+
+@pytest.mark.parametrize("tops", [None, [{2: -0.1}, {}]])
+def test_score_centering_requires_candidates_only_for_trained_tokens(tops):
+    row = entry([1], [2, 3], [-0.1, -0.2])
+    row.update(metadata={"node_id": "0"}, per_token_top_logps=tops)
+    with pytest.raises(openenv_harness.CaptureContractError, match="top log-probabilities"):
+        openenv_harness._turns_from_training_trace(TrainingTrace.from_entries([row]), score_centering=True)
+    row["loss_mask"] = [0, 0, 0]
+    turns = openenv_harness._turns_from_training_trace(TrainingTrace.from_entries([row]), score_centering=True)
+    assert turns[0].output_mask == [0, 0]
+
+
 def test_lossless_capture_preserves_rewritten_tail_and_partial_mask():
     entries = [
         entry([1, 2], [3, 4, 5], [-0.1, -0.2, -0.3], [0, 0, 1, 0, 1]),
@@ -108,13 +136,22 @@ def test_consumer_rejects_invalid_full_masks(mask):
 
 
 @pytest.mark.parametrize("adapter", [None, MCPHarnessAdapter()])
-def test_agent_owned_loop_gets_the_training_sampling(make_loop, adapter):
+@pytest.mark.parametrize("score_centering", [False, True])
+def test_agent_owned_loop_gets_the_training_sampling(make_loop, adapter, score_centering):
     factory_calls = []
-    make_loop(factory_builder=lambda **kwargs: factory_calls.append(kwargs), harness_adapter=adapter)
+    make_loop(
+        factory_builder=lambda **kwargs: factory_calls.append(kwargs),
+        harness_adapter=adapter,
+        score_centering=score_centering,
+        num_sampler_logprobs=3,
+    )
     if adapter is not None:
         assert factory_calls == [{}]
     else:
-        assert factory_calls == [{"sampling": openenv_harness.training_sampling({"temperature": 0.8})}]
+        expected = {"sampling": openenv_harness.training_sampling({"temperature": 0.8})}
+        if score_centering:
+            expected["top_logprobs"] = 3
+        assert factory_calls == [expected]
 
 
 class ServerInfoHandler(BaseHTTPRequestHandler):
@@ -147,11 +184,11 @@ def make_loop(vllm_server_url):
         config_fields = {f.name for f in dataclasses.fields(AsyncGRPOConfig)}
         config_kwargs = {k: kwargs.pop(k) for k in list(kwargs) if k in config_fields}
         config_kwargs.setdefault("temperature", 0.8)
+        config_kwargs.setdefault("score_centering", False)
         config_kwargs.setdefault("vllm_server_base_url", vllm_server_url)
         config = AsyncGRPOConfig(
             max_completion_length=32,
             max_concurrent_rollouts=8,
-            score_centering=False,
             report_to="none",
             **config_kwargs,
         )
@@ -214,11 +251,13 @@ class Session:
 class SessionFactory:
     """Picklable stand-in for a Harbor factory: every session replays `captured_entry()`."""
 
-    def __init__(self, **kwargs):
-        pass
+    def __init__(self, *, sampling, top_logprobs):
+        assert top_logprobs == 2
 
     def create(self, prompt, **kwargs):
-        return Session(captured_entry())
+        row = captured_entry()
+        row["per_token_top_logps"] = [{2: -0.1, 4: -3.0}, {3: -0.2}]
+        return Session(row)
 
 
 def random_reward(outcome):
@@ -237,6 +276,7 @@ def test_harness_trainer_with_vllm_produces_samples_from_sessions(tmp_path, vllm
         args=AsyncGRPOConfig(
             output_dir=str(tmp_path),
             num_generations=2,
+            num_sampler_logprobs=2,
             max_steps=1,
             temperature=0.8,
             vllm_server_base_url=vllm_server_url,
@@ -253,6 +293,8 @@ def test_harness_trainer_with_vllm_produces_samples_from_sessions(tmp_path, vllm
     assert sample.input_ids.tolist() == [1, 2, 3]
     assert sample.completion_mask.tolist() == [0, 1, 0]
     assert sample.advantage != 0
+    assert sample.sampler_ids.tolist() == [[-1, -1], [2, 4], [3, -1]]
+    np.testing.assert_allclose(sample.sampler_log_probs[1:], [[-0.1, -3.0], [-0.2, -np.inf]])
 
 
 def test_loop_owning_capture_rejects_truncated_sampling(make_loop):
@@ -533,7 +575,8 @@ def test_reconciliation_error_reaches_worker_failure_channel(make_loop, monkeypa
 
 
 @pytest.mark.parametrize("reward", [None, 0.0, 1.0])
-def test_harbor_session_to_worker_preserves_masks_and_outcome(make_loop, reward):
+@pytest.mark.parametrize("score_centering", [False, True])
+def test_harbor_session_to_worker_preserves_masks_and_outcome(make_loop, reward, score_centering):
     HarborSession = pytest.importorskip("harbor_env.harness").HarborSession
     from openenv.harbor.models import HarborRolloutResult, HarborTurn
 
@@ -562,6 +605,8 @@ def test_harbor_session_to_worker_preserves_masks_and_outcome(make_loop, reward)
         HarborTurn(turn=2, node_id="title", role="auxiliary"),
         HarborTurn(turn=3, node_id="retry", discarded=True),
     ]
+    if score_centering:
+        turns[0].per_token_top_logps = [{11: -0.1, 21: -3.0}, {12: -0.2}]
     result = HarborRolloutResult.model_validate_json(HarborRolloutResult(turns=turns, reward=reward).model_dump_json())
     env = MagicMock()
     env.run_rollout.return_value = result
@@ -576,7 +621,7 @@ def test_harbor_session_to_worker_preserves_masks_and_outcome(make_loop, reward)
         model="test",
         owns_env=True,
     )
-    loop = make_loop(SimpleNamespace(create=lambda *args, **kwargs: session))
+    loop = make_loop(SimpleNamespace(create=lambda *args, **kwargs: session), score_centering=score_centering)
     actual, _ = loop._run_session([])
     assert actual.reward == reward
     assert actual.tool_call_count == 2  # Usage includes the zero-masked agent call.
@@ -585,6 +630,8 @@ def test_harbor_session_to_worker_preserves_masks_and_outcome(make_loop, reward)
     assert rows[0].input_ids.tolist() == [10, 11, 12]
     assert rows[0].completion_mask.tolist() == [0, 1, 0]
     assert rows[0].old_log_probs.tolist() == pytest.approx([0.0, -0.1, -0.2])
+    if score_centering:
+        assert rows[0].sampler_ids.tolist() == [[-1, -1], [11, 21], [12, -1]]
     env.close.assert_called_once()
 
 

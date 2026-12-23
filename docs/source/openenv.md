@@ -662,7 +662,7 @@ Some agents cannot be driven this way because they own their own loop. A product
 For this, TRL provides an experimental **black-box (loop-owning)** path built on [`AsyncGRPOTrainer`]: `HarnessAsyncGRPOTrainer` drives an OpenEnv session factory. The agents and their sandboxes come from [Harbor](https://openenv.github.io/OpenEnv/main/environments/harbor), served through OpenEnv with `openenv harbor serve`, so every agent Harbor installs is trainable the same way: you pick one with `--harness`. See [`examples/async_grpo_harbor`](https://github.com/huggingface/trl/tree/main/examples/async_grpo_harbor) for a complete example, including a Hugging Face Jobs launcher.
 
 > [!NOTE]
-> This path requires `openenv>=0.7.0`, the first release with the `TrainingTrace` capture API: `pip install "openenv>=0.7.0"`.
+> With the default `score_centering=True`, install `openenv>=1.1.0` on both the trainer and the Harbor server and use the matching `harbor_env` checkout. Older versions with the `TrainingTrace` API (OpenEnv 0.7.0 and later) require `score_centering=False`.
 
 ### How it works
 
@@ -727,6 +727,12 @@ Return a `float`, or return `None` to mark the rollout unscorable so it is dropp
 
 > [!NOTE]
 > **Why not just use the verifier?** The verifier is the environment's job and answers one question, "how correct was the outcome," which keeps it clean and reusable for evaluation. The reward you train on is a separate, training-time decision (binarize the score, penalize degenerate behavior, drop unscorable rollouts). It also needs signals the verifier never sees, since the verifier only inspects the final result, while `rollout_reward_fn` also gets the trajectory (tool counts, `timed_out`, the trace). For example, a rollout can pass some tests yet never run `bash`; only `rollout_reward_fn` can see that and penalize it.
+
+#### Score centering with an agent-owned loop
+
+When score centering is enabled, TRL passes `top_logprobs=num_sampler_logprobs` (default 8) to the session factory. This requests extra log-probabilities without restricting which tokens the agent can sample. The capture must include `per_token_top_logps` for every trained token. TRL keeps the sampled token’s own log-probability separately, even when it falls outside the top candidates.
+
+Check `sampling/sampler_mass` for the mean probability mass covered by the captured candidates. If a custom factory or server cannot return them, set `score_centering=False` in `AsyncGRPOConfig`.
 
 #### Token eligibility comes from OpenEnv
 

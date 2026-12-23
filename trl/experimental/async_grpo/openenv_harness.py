@@ -37,12 +37,13 @@ from openenv.core.harness import (
     TrainingTrace,
 )
 from openenv.core.harness.capture.upstream import training_sampling
+from openenv.core.harness.training import TrainingTurn
 from openenv.core.llm_client import LLMResponse, ToolCall
 from transformers import PreTrainedModel, PreTrainedTokenizerBase, TrainerCallback
 
 from ...chat_template_utils import add_response_schema, parse_response
 from ...trainer.async_grpo_config import AsyncGRPOConfig
-from ...trainer.async_grpo_trainer import AsyncGRPOTrainer, AsyncRolloutLoop, Rollout, TurnRecord
+from ...trainer.async_grpo_trainer import AsyncGRPOTrainer, AsyncRolloutLoop, Rollout, TurnRecord, _by_token_id
 
 
 if TYPE_CHECKING:
@@ -132,7 +133,14 @@ class _HarnessRolloutLoop(AsyncRolloutLoop):
                 "repetition_penalty": 1.0,
             }
             sampling_kwargs = {key: value for key, value in sampling_kwargs.items() if value is not None}
-            self._factory = harness_session_factory(sampling=training_sampling(sampling_kwargs))
+            factory_kwargs = {"sampling": training_sampling(sampling_kwargs)}
+            if self.config.score_centering:
+                if "per_token_top_logps" not in TrainingTurn.model_fields:
+                    raise ValueError(
+                        "Score centering requires `openenv>=1.1.0`. Upgrade OpenEnv or set `score_centering=False`."
+                    )
+                factory_kwargs["top_logprobs"] = self.num_sampler_logprobs
+            self._factory = harness_session_factory(**factory_kwargs)
         else:
             self._factory = harness_session_factory()
             # TRL parses each sampled turn for the agent's tool calls, so it needs a response parser even though the
@@ -276,7 +284,7 @@ class _HarnessRolloutLoop(AsyncRolloutLoop):
                     timed_out = True
                 try:
                     captured = loop_session.fetch_training_trace()
-                    turns = _turns_from_training_trace(captured)
+                    turns = _turns_from_training_trace(captured, score_centering=self.config.score_centering)
                     entries = captured.to_trace_entries()
                     trace = entries
                 except (ValueError, TypeError, KeyError) as exc:
@@ -361,17 +369,31 @@ class _HarnessRolloutLoop(AsyncRolloutLoop):
         )
 
 
-def _turns_from_training_trace(trace: TrainingTrace) -> list[TurnRecord]:
-    """Map OpenEnv's validated full masks to TRL's completion masks."""
-    return [
-        TurnRecord(
-            list(turn.prompt_token_ids),
-            list(turn.completion_token_ids),
-            list(turn.per_token_logps),
-            list(turn.loss_mask[len(turn.prompt_token_ids) :]),
+def _turns_from_training_trace(trace: TrainingTrace, *, score_centering: bool = False) -> list[TurnRecord]:
+    """Keep the sampled log-probs separate from the sampler candidates used for score centering."""
+    turns = []
+    for turn in trace.turns:
+        mask = turn.loss_mask[len(turn.prompt_token_ids) :]
+        sampler_ids = sampler_logprobs = None
+        if score_centering and any(mask):
+            tops = turn.per_token_top_logps
+            if tops is None or any(keep and not top for keep, top in zip(mask, tops, strict=True)):
+                raise CaptureContractError(
+                    "Score centering requires top log-probabilities for every trained token. "
+                    "Check that the OpenEnv server and session factory support `top_logprobs` or set `score_centering=False`."
+                )
+            sampler_ids, sampler_logprobs = _by_token_id(tops)
+        turns.append(
+            TurnRecord(
+                list(turn.prompt_token_ids),
+                list(turn.completion_token_ids),
+                list(turn.per_token_logps),
+                list(mask),
+                output_sampler_ids=sampler_ids,
+                output_sampler_logprobs=sampler_logprobs,
+            )
         )
-        for turn in trace.turns
-    ]
+    return turns
 
 
 def _tool_call_counts_by_name(entries: list[TraceEntry]) -> dict[str, int]:
@@ -435,6 +457,8 @@ class HarnessAsyncGRPOTrainer(AsyncGRPOTrainer):
             Callable returning an OpenEnv `ResourceSessionFactory`, for example
             `functools.partial(HarborSessionFactory, server_url, ...)`. Without `harness_adapter`, it is called with
             `sampling=` built from the config's sampling parameters, so the agent samples with the training policy.
+            When score centering is enabled, it also receives `top_logprobs=config.num_sampler_logprobs` and the
+            captured turns must include `per_token_top_logps` for trained tokens.
             With `harness_adapter`, it is called without arguments. It is called in the rollout process, so it must be
             picklable: a module-level function, a `functools.partial` or a callable class instance, not a lambda.
         train_dataset ([`~datasets.Dataset`] or [`~datasets.IterableDataset`]):

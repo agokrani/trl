@@ -599,16 +599,19 @@ Messages: TypeAlias = list[dict[str, str]]
 RolloutId: TypeAlias = str
 
 
-def _by_token_id(top_logprobs: list[dict[str, float]]) -> tuple[np.ndarray, np.ndarray]:
+def _by_token_id(top_logprobs: list[dict[str, float]] | list[dict[int, float]]) -> tuple[np.ndarray, np.ndarray]:
     """
-    Read each token's top log-probs as token ids, which vLLM spells `token_id:<id>` when asked for ids, and log-probs.
+    Read top log-probs keyed by token id (integers in OpenEnv, `token_id:<id>` strings in vLLM).
     Returns both as `(num_tokens, K)` arrays, padded with `-1` and `-inf` past a token's entries.
     """
     width = max(map(len, top_logprobs))
     shape = (len(top_logprobs), width)
     ids = np.fromiter(
         chain.from_iterable(
-            chain((int(token.removeprefix("token_id:")) for token in top), repeat(-1, width - len(top)))
+            chain(
+                (token if isinstance(token, int) else int(token.removeprefix("token_id:")) for token in top),
+                repeat(-1, width - len(top)),
+            )
             for top in top_logprobs
         ),
         dtype=np.int64,
